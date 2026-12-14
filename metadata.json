@@ -1,0 +1,8 @@
+{
+  "name": "IG Vault",
+  "description": "Shared mobile-first PWA to archive Instagram posts and reels to Google Drive and Google Sheets with AI vague-memory search.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
