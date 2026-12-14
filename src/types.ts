@@ -25,19 +25,19 @@ export interface AIExtractionResult {
   search_keywords: string[];
 }
 
-export interface ScrapedPostMetadata {
-  caption: string;
-  username: string;
-  location: string;
-  imageUrl: string;
+export interface WorkspaceSetup {
+  rootFolderId: string;
+  rootFolderUrl: string;
+  spreadsheetId: string;
+  spreadsheetUrl: string;
+  sheetTabName: string;
+  sheetId: number;
 }
 
-export interface ArchivePipelineResult {
-  cleanUrl: string;
-  scraped: ScrapedPostMetadata;
-  analysis: AIExtractionResult;
-  imageBase64: string;
-  imageMimeType: string;
+export interface GoogleUserProfile {
+  name?: string;
+  email?: string;
+  picture?: string;
 }
 
 export interface VaultItem {
@@ -68,3 +68,10 @@ export type ArchiveStage =
   | 'saving'
   | 'saved'
   | 'error';
+
+export interface ArchiveApiResponse {
+  item: VaultItem;
+  workspace: WorkspaceSetup;
+  cleanUrl: string;
+  imageDataUrl?: string;
+}

@@ -14,7 +14,6 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type {User} from 'firebase/auth';
 import {ConfirmDialog} from './components/ConfirmDialog';
 import {GoogleSignInButton} from './components/GoogleSignInButton';
 import {OfflineIndicator} from './components/OfflineIndicator';
@@ -23,33 +22,34 @@ import {ShareVaultModal} from './components/ShareVaultModal';
 import {StatusBanner} from './components/StatusBanner';
 import {VaultCard} from './components/VaultCard';
 import {
-  clearCachedToken,
-  getAccessToken,
-  googleSignIn,
-  initAuth,
-  logout,
+  clearStoredSession,
+  getGoogleClientId,
+  isSessionTokenValid,
+  markStoredSessionExpired,
+  readStoredSession,
+  requestGoogleAccessToken,
 } from './lib/googleAuth';
-import {
-  deleteVaultItemInWorkspace,
-  ensureVaultWorkspace,
-  fetchVaultItems,
-  saveArchiveToWorkspace,
-  updateVaultItemInWorkspace,
-  WorkspaceAuthError,
-  type WorkspaceSetup,
-} from './lib/googleWorkspace';
 import {
   CATEGORY_LABELS,
   VAULT_CATEGORIES,
-  type ArchivePipelineResult,
+  type ArchiveApiResponse,
   type ArchiveStage,
+  type GoogleUserProfile,
   type SearchMatch,
   type VaultCategory,
   type VaultItem,
+  type WorkspaceSetup,
 } from './types';
 
 const CACHE_STORAGE_KEY = 'ig_vault_items_cache_v1';
 const THEME_STORAGE_KEY = 'ig_vault_theme';
+
+interface PendingScreenshotPayload {
+  imageBase64: string;
+  imageMimeType: string;
+  caption: string;
+  instagramUrl: string;
+}
 
 function extractAndCleanInstagramUrl(rawInput: string): string | null {
   const match = String(rawInput || '').match(/https?:\/\/[^\s"'<>]+/i);
@@ -131,11 +131,20 @@ export default function App() {
     }
   }, [theme]);
 
-  // Auth & Workspace state
-  const [user, setUser] = useState<User | null>(null);
-  const [accessToken, setAccessToken] = useState<string | null>(null);
-  const [needsAuth, setNeedsAuth] = useState(true);
-  const [isRestoringSession, setIsRestoringSession] = useState(true);
+  // Auth & Workspace state (GIS OAuth2 token persisted in localStorage)
+  const initialSession = useMemo(() => readStoredSession(), []);
+  const initialTokenValid = isSessionTokenValid(initialSession);
+  const googleClientConfigured = Boolean(getGoogleClientId());
+
+  const [userProfile, setUserProfile] = useState<GoogleUserProfile | null>(
+    () => initialSession?.profile || null
+  );
+  const [accessToken, setAccessToken] = useState<string | null>(() =>
+    initialTokenValid ? initialSession?.accessToken || null : null
+  );
+  const [tokenExpired, setTokenExpired] = useState<boolean>(() =>
+    Boolean(initialSession && !initialTokenValid)
+  );
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [workspace, setWorkspace] = useState<WorkspaceSetup | null>(null);
@@ -154,7 +163,8 @@ export default function App() {
   const [archiveError, setArchiveError] = useState<string | null>(null);
   const [canUseScreenshotFallback, setCanUseScreenshotFallback] = useState(false);
   const [savedPreviewItem, setSavedPreviewItem] = useState<VaultItem | null>(null);
-  const [pendingArchiveResult, setPendingArchiveResult] = useState<ArchivePipelineResult | null>(
+  const [pendingInstagramUrl, setPendingInstagramUrl] = useState<string | null>(null);
+  const [pendingScreenshot, setPendingScreenshot] = useState<PendingScreenshotPayload | null>(
     null
   );
 
@@ -186,48 +196,81 @@ export default function App() {
   const [isMutating, setIsMutating] = useState(false);
 
   const shareHandledRef = useRef(false);
-  const accessTokenRef = useRef<string | null>(null);
-  const workspaceRef = useRef<WorkspaceSetup | null>(null);
-  const pendingArchiveRef = useRef<ArchivePipelineResult | null>(null);
-  const syncedOnRestoreRef = useRef(false);
+  const initialSyncDoneRef = useRef(false);
+  const accessTokenRef = useRef<string | null>(accessToken);
+  const pendingUrlRef = useRef<string | null>(pendingInstagramUrl);
+  const pendingScreenshotRef = useRef<PendingScreenshotPayload | null>(pendingScreenshot);
 
   useEffect(() => {
     accessTokenRef.current = accessToken;
   }, [accessToken]);
 
   useEffect(() => {
-    workspaceRef.current = workspace;
-  }, [workspace]);
+    pendingUrlRef.current = pendingInstagramUrl;
+  }, [pendingInstagramUrl]);
 
   useEffect(() => {
-    pendingArchiveRef.current = pendingArchiveResult;
-  }, [pendingArchiveResult]);
+    pendingScreenshotRef.current = pendingScreenshot;
+  }, [pendingScreenshot]);
 
   const handleAuthExpired = useCallback(() => {
-    clearCachedToken();
+    const expired = markStoredSessionExpired();
     setAccessToken(null);
-    setNeedsAuth(true);
-    setAuthError('Sesi Google berakhir. Masuk kembali untuk menyinkronkan dengan Drive & Sheets.');
+    accessTokenRef.current = null;
+    if (expired?.profile) {
+      setUserProfile(expired.profile);
+    }
+    setTokenExpired(true);
+    setAuthError(
+      'Sesi Google Drive telah berakhir. Klik "Hubungkan Ulang Google Drive" untuk melanjutkan.'
+    );
   }, []);
+
+  const getLiveAccessToken = useCallback((): string | null => {
+    const stored = readStoredSession();
+    if (stored && isSessionTokenValid(stored) && stored.accessToken) {
+      return stored.accessToken;
+    }
+    if (accessTokenRef.current || stored) {
+      handleAuthExpired();
+    }
+    return null;
+  }, [handleAuthExpired]);
 
   const syncWorkspaceAndFeed = useCallback(
     async (token: string): Promise<WorkspaceSetup | null> => {
       setIsLoadingFeed(true);
       setFeedError(null);
       try {
-        const ws = await ensureVaultWorkspace(token);
+        const res = await fetch('/api/search', {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          items?: VaultItem[];
+          workspace?: WorkspaceSetup;
+          error?: string;
+          code?: string;
+        };
+
+        if (res.status === 401 || data.code === 'TOKEN_EXPIRED') {
+          handleAuthExpired();
+          return null;
+        }
+        if (!res.ok) {
+          throw new Error(data.error || 'Gagal memuat IG Vault Index.');
+        }
+
+        const ws = data.workspace || null;
+        const rows = Array.isArray(data.items) ? data.items : [];
         setWorkspace(ws);
-        workspaceRef.current = ws;
-        const rows = await fetchVaultItems(token, ws);
         setItems(rows);
         writeCachedItems(rows);
         return ws;
       } catch (err) {
-        if (err instanceof WorkspaceAuthError) {
-          handleAuthExpired();
-        } else {
-          setFeedError((err as Error).message || 'Gagal memuat IG Vault Index.');
-        }
+        setFeedError((err as Error).message || 'Gagal memuat IG Vault Index.');
         return null;
       } finally {
         setIsLoadingFeed(false);
@@ -236,123 +279,29 @@ export default function App() {
     [handleAuthExpired]
   );
 
-  const persistArchiveToGoogle = useCallback(
-    async (result: ArchivePipelineResult, token: string, existingWorkspace?: WorkspaceSetup | null) => {
-      setStage('saving');
-      setStatusMessage('Menyimpan foto & ringkasan ke Google Drive...');
-      try {
-        const ws = existingWorkspace || (await ensureVaultWorkspace(token));
-        setWorkspace(ws);
-        workspaceRef.current = ws;
-
-        const saved = await saveArchiveToWorkspace(token, ws, result);
-        const dataUrl = `data:${result.imageMimeType};base64,${result.imageBase64}`;
-        setInstantPreviewMap((prev) => ({...prev, [saved.id]: dataUrl}));
-
-        setItems((prev) => {
-          const next = [saved, ...prev];
-          writeCachedItems(next);
-          return next;
-        });
-
-        setPendingArchiveResult(null);
-        pendingArchiveRef.current = null;
-        setSavedPreviewItem(saved);
-        setStage('saved');
-        setStatusMessage('Disimpan ke Drive!');
-      } catch (err) {
-        if (err instanceof WorkspaceAuthError) {
-          setPendingArchiveResult(result);
-          pendingArchiveRef.current = result;
-          setStage('idle');
-          handleAuthExpired();
-        } else {
-          setStage('error');
-          setArchiveError((err as Error).message || 'Gagal menyimpan ke Google Drive.');
-          setCanUseScreenshotFallback(false);
-        }
-      }
-    },
-    [handleAuthExpired]
-  );
-
+  // Sync on initial load if a valid GIS token was restored from localStorage
   useEffect(() => {
-    const unsubscribe = initAuth(
-      (authedUser, token) => {
-        setUser(authedUser);
-        setAccessToken(token);
-        accessTokenRef.current = token;
-        setNeedsAuth(false);
-        setIsRestoringSession(false);
-        setAuthError(null);
+    if (initialSyncDoneRef.current) return;
+    initialSyncDoneRef.current = true;
+    if (accessToken) {
+      void syncWorkspaceAndFeed(accessToken);
+    }
+  }, [accessToken, syncWorkspaceAndFeed]);
 
-        if (!syncedOnRestoreRef.current) {
-          syncedOnRestoreRef.current = true;
-          void syncWorkspaceAndFeed(token).then((ws) => {
-            if (pendingArchiveRef.current) {
-              void persistArchiveToGoogle(pendingArchiveRef.current, token, ws);
-            }
-          });
-        } else if (pendingArchiveRef.current) {
-          void persistArchiveToGoogle(pendingArchiveRef.current, token, workspaceRef.current);
-        }
-      },
-      (maybeUser) => {
-        setUser(maybeUser);
-        setAccessToken(null);
-        accessTokenRef.current = null;
-        setNeedsAuth(true);
-        setIsRestoringSession(false);
-        syncedOnRestoreRef.current = false;
-      },
-      () => {
-        setIsRestoringSession(true);
+  // Periodically check token expiry while app stays open
+  useEffect(() => {
+    if (!accessToken) return;
+    const timer = window.setInterval(() => {
+      const stored = readStoredSession();
+      if (!stored || !isSessionTokenValid(stored)) {
+        handleAuthExpired();
       }
-    );
-    return () => unsubscribe();
-  }, [persistArchiveToGoogle, syncWorkspaceAndFeed]);
-
-  const handleLogin = useCallback(
-    async (selectAccount = false) => {
-      setIsLoggingIn(true);
-      setAuthError(null);
-      try {
-        const res = await googleSignIn(selectAccount, selectAccount ? null : user?.email);
-        if (res) {
-          setUser(res.user);
-          setAccessToken(res.accessToken);
-          accessTokenRef.current = res.accessToken;
-          setNeedsAuth(false);
-          syncedOnRestoreRef.current = true;
-          const ws = await syncWorkspaceAndFeed(res.accessToken);
-          if (pendingArchiveRef.current) {
-            await persistArchiveToGoogle(pendingArchiveRef.current, res.accessToken, ws);
-          }
-        }
-      } catch (err) {
-        const msg = (err as Error).message || 'Proses masuk Google belum selesai.';
-        setAuthError(msg);
-      } finally {
-        setIsLoggingIn(false);
-      }
-    },
-    [persistArchiveToGoogle, syncWorkspaceAndFeed, user?.email]
-  );
-
-  const handleSignOut = async () => {
-    await logout();
-    setUser(null);
-    setAccessToken(null);
-    accessTokenRef.current = null;
-    setWorkspace(null);
-    workspaceRef.current = null;
-    syncedOnRestoreRef.current = false;
-    setNeedsAuth(true);
-    setShowShareModal(false);
-  };
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [accessToken, handleAuthExpired]);
 
   const runArchivePipeline = useCallback(
-    async (rawUrl: string) => {
+    async (rawUrl: string, explicitToken?: string) => {
       const cleaned = extractAndCleanInstagramUrl(rawUrl);
       if (!cleaned) {
         setStage('error');
@@ -365,110 +314,227 @@ export default function App() {
       setSavedPreviewItem(null);
       setArchiveError(null);
       setCanUseScreenshotFallback(false);
-      setPendingArchiveResult(null);
-      pendingArchiveRef.current = null;
+
+      const token = explicitToken || getLiveAccessToken();
+      if (!token) {
+        setPendingInstagramUrl(cleaned);
+        pendingUrlRef.current = cleaned;
+        setStage('idle');
+        return;
+      }
+
+      setPendingInstagramUrl(null);
+      pendingUrlRef.current = null;
       setStage('scraping');
       setStatusMessage('Mengambil postingan Instagram...');
 
+      const analyzingTimer = window.setTimeout(() => {
+        setStage((prev) => (prev === 'scraping' ? 'analyzing' : prev));
+        setStatusMessage('Menganalisis foto & caption dengan Gemini...');
+      }, 4000);
+      const savingTimer = window.setTimeout(() => {
+        setStage((prev) => (prev === 'scraping' || prev === 'analyzing' ? 'saving' : prev));
+        setStatusMessage('Menyimpan foto & ringkasan ke Google Drive...');
+      }, 9500);
+
       try {
-        const response = await fetch('/api/archive?stream=1', {
+        const res = await fetch('/api/archive', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Accept: 'text/event-stream',
+            Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({instagramUrl: cleaned}),
         });
 
-        const contentType = response.headers.get('content-type') || '';
-        if (!response.ok && !contentType.includes('text/event-stream')) {
-          const errJson = (await response.json().catch(() => ({}))) as {
-            error?: string;
-            canUseScreenshotFallback?: boolean;
-          };
+        const data = (await res.json().catch(() => ({}))) as Partial<ArchiveApiResponse> & {
+          error?: string;
+          code?: string;
+          canUseScreenshotFallback?: boolean;
+        };
+
+        if (res.status === 401 || data.code === 'TOKEN_EXPIRED') {
+          setPendingInstagramUrl(cleaned);
+          pendingUrlRef.current = cleaned;
+          setStage('idle');
+          handleAuthExpired();
+          return;
+        }
+
+        if (!res.ok || !data.item) {
           setStage('error');
-          setArchiveError(errJson.error || `Gagal mengambil postingan (${response.status}).`);
-          setCanUseScreenshotFallback(Boolean(errJson.canUseScreenshotFallback));
-          if (errJson.canUseScreenshotFallback) {
+          setArchiveError(data.error || `Gagal mengarsipkan postingan (${res.status}).`);
+          setCanUseScreenshotFallback(Boolean(data.canUseScreenshotFallback));
+          if (data.canUseScreenshotFallback) {
             setScreenshotUrl(cleaned);
           }
           return;
         }
 
-        if (contentType.includes('text/event-stream') && response.body) {
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = '';
-          let finalResult: ArchivePipelineResult | null = null;
-
-          while (true) {
-            const {value, done} = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, {stream: true});
-
-            const blocks = buffer.split('\n\n');
-            buffer = blocks.pop() || '';
-
-            for (const block of blocks) {
-              const lines = block.split('\n');
-              let eventName = 'message';
-              let dataStr = '';
-              for (const line of lines) {
-                if (line.startsWith('event:')) eventName = line.slice(6).trim();
-                else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
-              }
-              if (!dataStr) continue;
-              const payload = JSON.parse(dataStr);
-
-              if (eventName === 'progress') {
-                setStage(payload.step as ArchiveStage);
-                setStatusMessage(payload.message || 'Memproses...');
-              } else if (eventName === 'error') {
-                setStage('error');
-                setArchiveError(payload.error || 'Tidak dapat mengambil postingan ini.');
-                setCanUseScreenshotFallback(Boolean(payload.canUseScreenshotFallback));
-                if (payload.canUseScreenshotFallback) {
-                  setScreenshotUrl(cleaned);
-                }
-                return;
-              } else if (eventName === 'complete') {
-                finalResult = payload as ArchivePipelineResult;
-              }
-            }
-          }
-
-          if (!finalResult) {
-            throw new Error('Aliran proses arsip berhenti tanpa mengembalikan data postingan.');
-          }
-
-          const token = accessTokenRef.current || getAccessToken();
-          if (token) {
-            await persistArchiveToGoogle(finalResult, token, workspaceRef.current);
-          } else {
-            setPendingArchiveResult(finalResult);
-            pendingArchiveRef.current = finalResult;
-            setStage('idle');
-          }
-        } else {
-          const data = (await response.json()) as ArchivePipelineResult;
-          const token = accessTokenRef.current || getAccessToken();
-          if (token) {
-            await persistArchiveToGoogle(data, token, workspaceRef.current);
-          } else {
-            setPendingArchiveResult(data);
-            pendingArchiveRef.current = data;
-            setStage('idle');
-          }
+        const saved = data.item;
+        if (data.workspace) {
+          setWorkspace(data.workspace);
         }
+        if (data.imageDataUrl) {
+          setInstantPreviewMap((prev) => ({...prev, [saved.id]: data.imageDataUrl!}));
+        }
+        setItems((prev) => {
+          const next = [saved, ...prev.filter((it) => it.id !== saved.id)];
+          writeCachedItems(next);
+          return next;
+        });
+        setSavedPreviewItem(saved);
+        setStage('saved');
+        setStatusMessage('Disimpan ke Drive!');
       } catch (err) {
         setStage('error');
         setArchiveError((err as Error).message || 'Terjadi gangguan jaringan saat mengarsipkan.');
         setCanUseScreenshotFallback(true);
         setScreenshotUrl(cleaned);
+      } finally {
+        window.clearTimeout(analyzingTimer);
+        window.clearTimeout(savingTimer);
       }
     },
-    [persistArchiveToGoogle]
+    [getLiveAccessToken, handleAuthExpired]
   );
+
+  const submitScreenshotPayload = useCallback(
+    async (payload: PendingScreenshotPayload, explicitToken?: string) => {
+      setSavedPreviewItem(null);
+      setArchiveError(null);
+      setCanUseScreenshotFallback(false);
+
+      const token = explicitToken || getLiveAccessToken();
+      if (!token) {
+        setPendingScreenshot(payload);
+        pendingScreenshotRef.current = payload;
+        setStage('idle');
+        return;
+      }
+
+      setPendingScreenshot(null);
+      pendingScreenshotRef.current = null;
+      setStage('analyzing');
+      setStatusMessage('Menganalisis screenshot dengan Gemini...');
+
+      const savingTimer = window.setTimeout(() => {
+        setStage((prev) => (prev === 'analyzing' ? 'saving' : prev));
+        setStatusMessage('Menyimpan screenshot ke Google Drive...');
+      }, 4500);
+
+      try {
+        const res = await fetch('/api/archive', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            mode: 'screenshot',
+            imageBase64: payload.imageBase64,
+            imageMimeType: payload.imageMimeType,
+            caption: payload.caption,
+            instagramUrl: payload.instagramUrl,
+          }),
+        });
+
+        const data = (await res.json().catch(() => ({}))) as Partial<ArchiveApiResponse> & {
+          error?: string;
+          code?: string;
+        };
+
+        if (res.status === 401 || data.code === 'TOKEN_EXPIRED') {
+          setPendingScreenshot(payload);
+          pendingScreenshotRef.current = payload;
+          setStage('idle');
+          handleAuthExpired();
+          return;
+        }
+
+        if (!res.ok || !data.item) {
+          throw new Error(data.error || 'Gagal menganalisis screenshot.');
+        }
+
+        const saved = data.item;
+        if (data.workspace) {
+          setWorkspace(data.workspace);
+        }
+        if (data.imageDataUrl) {
+          setInstantPreviewMap((prev) => ({...prev, [saved.id]: data.imageDataUrl!}));
+        }
+        setItems((prev) => {
+          const next = [saved, ...prev.filter((it) => it.id !== saved.id)];
+          writeCachedItems(next);
+          return next;
+        });
+
+        setScreenshotFile(null);
+        setScreenshotCaption('');
+        setScreenshotUrl('');
+        setShowScreenshotPanel(false);
+        setSavedPreviewItem(saved);
+        setStage('saved');
+        setStatusMessage('Disimpan ke Drive!');
+      } catch (err) {
+        setStage('error');
+        setArchiveError((err as Error).message || 'Tidak dapat menganalisis screenshot.');
+      } finally {
+        window.clearTimeout(savingTimer);
+      }
+    },
+    [getLiveAccessToken, handleAuthExpired]
+  );
+
+  const handleLogin = useCallback(
+    async (selectAccount = false) => {
+      setIsLoggingIn(true);
+      setAuthError(null);
+      try {
+        const session = await requestGoogleAccessToken({
+          prompt: selectAccount ? 'select_account' : '',
+          loginHint: selectAccount ? undefined : userProfile?.email,
+        });
+        if (!session.accessToken) {
+          throw new Error('Token akses Google tidak diterima.');
+        }
+        setAccessToken(session.accessToken);
+        accessTokenRef.current = session.accessToken;
+        setUserProfile(session.profile);
+        setTokenExpired(false);
+
+        await syncWorkspaceAndFeed(session.accessToken);
+
+        if (pendingUrlRef.current) {
+          const urlToRun = pendingUrlRef.current;
+          setPendingInstagramUrl(null);
+          pendingUrlRef.current = null;
+          await runArchivePipeline(urlToRun, session.accessToken);
+        } else if (pendingScreenshotRef.current) {
+          const payload = pendingScreenshotRef.current;
+          setPendingScreenshot(null);
+          pendingScreenshotRef.current = null;
+          await submitScreenshotPayload(payload, session.accessToken);
+        }
+      } catch (err) {
+        setAuthError((err as Error).message || 'Proses masuk Google belum selesai.');
+      } finally {
+        setIsLoggingIn(false);
+      }
+    },
+    [runArchivePipeline, submitScreenshotPayload, syncWorkspaceAndFeed, userProfile?.email]
+  );
+
+  const handleSignOut = () => {
+    clearStoredSession();
+    setUserProfile(null);
+    setAccessToken(null);
+    accessTokenRef.current = null;
+    setTokenExpired(false);
+    setWorkspace(null);
+    setShowShareModal(false);
+    setAuthError(null);
+  };
 
   // Check URL parameters from PWA Share Target on mount
   useEffect(() => {
@@ -516,46 +582,12 @@ export default function App() {
     e.preventDefault();
     if (!screenshotFile) return;
 
-    setSavedPreviewItem(null);
-    setArchiveError(null);
-    setCanUseScreenshotFallback(false);
-    setStage('analyzing');
-    setStatusMessage('Menganalisis screenshot dengan Gemini...');
-
-    try {
-      const res = await fetch('/api/analyze-screenshot', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          imageBase64: screenshotFile.base64,
-          imageMimeType: screenshotFile.mimeType,
-          caption: screenshotCaption,
-          instagramUrl: screenshotUrl,
-        }),
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Gagal menganalisis screenshot.');
-      }
-
-      const result = data as ArchivePipelineResult;
-      const token = accessTokenRef.current || getAccessToken();
-      if (token) {
-        await persistArchiveToGoogle(result, token, workspaceRef.current);
-        setScreenshotFile(null);
-        setScreenshotCaption('');
-        setScreenshotUrl('');
-        setShowScreenshotPanel(false);
-      } else {
-        setPendingArchiveResult(result);
-        pendingArchiveRef.current = result;
-        setStage('idle');
-      }
-    } catch (err) {
-      setStage('error');
-      setArchiveError((err as Error).message || 'Tidak dapat menganalisis screenshot.');
-    }
+    await submitScreenshotPayload({
+      imageBase64: screenshotFile.base64,
+      imageMimeType: screenshotFile.mimeType,
+      caption: screenshotCaption,
+      instagramUrl: screenshotUrl,
+    });
   };
 
   const handleSearchSubmit = async (e: React.FormEvent) => {
@@ -565,6 +597,16 @@ export default function App() {
       setActiveSearchQuery(null);
       setSearchMatches(null);
       setSearchError(null);
+      return;
+    }
+
+    const token = getLiveAccessToken();
+    if (!token) {
+      setSearchError(
+        tokenExpired
+          ? 'Sesi Google Drive berakhir. Hubungkan ulang Google Drive untuk mencari.'
+          : 'Masuk dengan Google Drive terlebih dahulu untuk menjalankan pencarian memori AI.'
+      );
       return;
     }
 
@@ -579,10 +621,21 @@ export default function App() {
     try {
       const res = await fetch('/api/search', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({query: trimmed, items}),
       });
-      const data = (await res.json()) as {matches?: SearchMatch[]; error?: string};
+      const data = (await res.json().catch(() => ({}))) as {
+        matches?: SearchMatch[];
+        error?: string;
+        code?: string;
+      };
+      if (res.status === 401 || data.code === 'TOKEN_EXPIRED') {
+        handleAuthExpired();
+        return;
+      }
       if (!res.ok) {
         throw new Error(data.error || 'Pencarian gagal.');
       }
@@ -603,15 +656,41 @@ export default function App() {
   };
 
   const confirmAndApplyEdit = async () => {
-    if (!pendingEdit || !accessToken || !workspace) return;
+    if (!pendingEdit) return;
+    const token = getLiveAccessToken();
+    if (!token) {
+      setPendingEdit(null);
+      return;
+    }
+
     setIsMutating(true);
     try {
-      const updated = await updateVaultItemInWorkspace(
-        accessToken,
-        workspace,
-        pendingEdit.item,
-        pendingEdit.updates
-      );
+      const res = await fetch('/api/archive', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          item: pendingEdit.item,
+          updates: pendingEdit.updates,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        item?: VaultItem;
+        error?: string;
+        code?: string;
+      };
+      if (res.status === 401 || data.code === 'TOKEN_EXPIRED') {
+        handleAuthExpired();
+        setPendingEdit(null);
+        return;
+      }
+      if (!res.ok || !data.item) {
+        throw new Error(data.error || 'Gagal memperbarui entri.');
+      }
+
+      const updated = data.item;
       setItems((prev) => {
         const next = prev.map((it) => (it.id === updated.id ? updated : it));
         writeCachedItems(next);
@@ -622,11 +701,7 @@ export default function App() {
       }
       setPendingEdit(null);
     } catch (err) {
-      if (err instanceof WorkspaceAuthError) {
-        handleAuthExpired();
-      } else {
-        setFeedError((err as Error).message || 'Gagal memperbarui entri.');
-      }
+      setFeedError((err as Error).message || 'Gagal memperbarui entri.');
       setPendingEdit(null);
     } finally {
       setIsMutating(false);
@@ -634,10 +709,37 @@ export default function App() {
   };
 
   const confirmAndApplyDelete = async () => {
-    if (!pendingDelete || !accessToken || !workspace) return;
+    if (!pendingDelete) return;
+    const token = getLiveAccessToken();
+    if (!token) {
+      setPendingDelete(null);
+      return;
+    }
+
     setIsMutating(true);
     try {
-      await deleteVaultItemInWorkspace(accessToken, workspace, pendingDelete);
+      const res = await fetch('/api/archive', {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({item: pendingDelete}),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        code?: string;
+      };
+      if (res.status === 401 || data.code === 'TOKEN_EXPIRED') {
+        handleAuthExpired();
+        setPendingDelete(null);
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(data.error || 'Gagal menghapus entri.');
+      }
+
       const deletedId = pendingDelete.id;
       setItems((prev) => {
         const next = prev.filter((it) => it.id !== deletedId);
@@ -648,16 +750,10 @@ export default function App() {
         setSavedPreviewItem(null);
         setStage('idle');
       }
-      const refreshed = await fetchVaultItems(accessToken, workspace);
-      setItems(refreshed);
-      writeCachedItems(refreshed);
       setPendingDelete(null);
+      await syncWorkspaceAndFeed(token);
     } catch (err) {
-      if (err instanceof WorkspaceAuthError) {
-        handleAuthExpired();
-      } else {
-        setFeedError((err as Error).message || 'Gagal menghapus entri.');
-      }
+      setFeedError((err as Error).message || 'Gagal menghapus entri.');
       setPendingDelete(null);
     } finally {
       setIsMutating(false);
@@ -699,6 +795,7 @@ export default function App() {
 
   const isArchiving =
     stage === 'scraping' || stage === 'downloading' || stage === 'analyzing' || stage === 'saving';
+  const hasPendingWork = Boolean(pendingInstagramUrl || pendingScreenshot);
 
   return (
     <div className="min-h-screen bg-[#f7f8fa] dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-20 transition-colors duration-200">
@@ -728,7 +825,7 @@ export default function App() {
 
             <PWAInstallButton />
 
-            {accessToken && user ? (
+            {accessToken ? (
               <button
                 type="button"
                 onClick={() => setShowShareModal(true)}
@@ -736,17 +833,24 @@ export default function App() {
               >
                 <Users className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
                 <span className="max-w-[110px] truncate">
-                  {user.displayName?.split(' ')[0] || 'Vault'}
+                  {userProfile?.name?.split(' ')[0] || 'Vault'}
                 </span>
               </button>
             ) : (
               <button
                 type="button"
                 onClick={() => void handleLogin(false)}
-                disabled={isLoggingIn || isRestoringSession}
-                className="inline-flex min-h-[44px] items-center rounded-xl bg-slate-900 dark:bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0"
+                disabled={isLoggingIn}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0"
               >
-                {isRestoringSession ? 'Memuat...' : isLoggingIn ? 'Masuk...' : 'Masuk'}
+                {tokenExpired && <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                <span>
+                  {isLoggingIn
+                    ? 'Menghubungkan...'
+                    : tokenExpired
+                      ? 'Hubungkan Ulang'
+                      : 'Masuk'}
+                </span>
               </button>
             )}
           </div>
@@ -842,7 +946,8 @@ export default function App() {
           errorMessage={archiveError}
           canUseScreenshotFallback={canUseScreenshotFallback}
           savedItem={savedPreviewItem}
-          needsAuthToFinishSave={Boolean(pendingArchiveResult && !accessToken)}
+          needsAuthToFinishSave={Boolean(hasPendingWork && !accessToken)}
+          isReconnect={tokenExpired}
           onSignInToFinish={() => void handleLogin(false)}
           onOpenScreenshotFallback={() => setShowScreenshotPanel(true)}
           onDismiss={() => {
@@ -953,17 +1058,19 @@ export default function App() {
           )}
         </section>
 
-        {/* Google Sign-In Gate (only shown once initial session restore check finishes) */}
-        {needsAuth && !isRestoringSession && (
+        {/* Google Sign-In / Reconnect Gate */}
+        {!accessToken && (
           <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-8 text-center shadow-xs">
             <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
-              {user
-                ? `Lanjutkan sebagai ${user.displayName?.split(' ')[0] || user.email}`
+              {tokenExpired
+                ? userProfile?.name
+                  ? `Hubungkan ulang Drive, ${userProfile.name.split(' ')[0]}`
+                  : 'Sesi Google Drive berakhir'
                 : 'Simpan rekomendasi Instagram favorit ke Google Drive bersama'}
             </h1>
             <p className="mx-auto mt-2.5 max-w-xl text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-              {user
-                ? 'Izin akses Google Drive dan Sheets perlu disegarkan sekali lagi agar arsip bisa tersinkronisasi.'
+              {tokenExpired
+                ? 'Token akses Google Drive sudah kedaluwarsa. Klik tombol di bawah untuk menghubungkan ulang Google Drive dan menyinkronkan IG Vault Index.'
                 : (
                   <>
                     Hubungkan akun Google agar IG Vault dapat merapikan foto dan ringkasan di folder{' '}
@@ -973,18 +1080,33 @@ export default function App() {
                 )}
             </p>
 
+            {!googleClientConfigured && (
+              <p className="mx-auto mt-3 max-w-lg rounded-xl border border-amber-200 dark:border-amber-900/70 bg-amber-50 dark:bg-amber-950/40 px-4 py-2.5 text-xs font-medium text-amber-800 dark:text-amber-200">
+                <code>VITE_GOOGLE_CLIENT_ID</code> belum diatur. Tambahkan Google OAuth Client ID di environment variables agar tombol masuk Google dapat digunakan.
+              </p>
+            )}
+
             {authError && (
               <p className="mx-auto mt-3 max-w-md text-xs font-medium text-red-600 dark:text-red-400">
                 {authError}
               </p>
             )}
 
-            <div className="mt-5 flex justify-center">
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
               <GoogleSignInButton
                 onClick={() => void handleLogin(false)}
-                disabled={isLoggingIn}
-                label={user ? 'Hubungkan Ulang Google Drive' : 'Masuk dengan Google'}
+                disabled={isLoggingIn || !googleClientConfigured}
+                label={tokenExpired ? 'Hubungkan Ulang Google Drive' : 'Masuk dengan Google'}
               />
+              {tokenExpired && (
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+                >
+                  Keluar
+                </button>
+              )}
             </div>
           </section>
         )}
@@ -1096,6 +1218,7 @@ export default function App() {
                   accessToken={accessToken}
                   instantDataUrl={instantPreviewMap[item.id]}
                   matchReason={matchReasonById.get(item.id)}
+                  onTokenExpired={handleAuthExpired}
                   onRequestEdit={(targetItem, updates) =>
                     setPendingEdit({item: targetItem, updates})
                   }
@@ -1112,12 +1235,12 @@ export default function App() {
       <ShareVaultModal
         open={showShareModal}
         workspace={workspace}
-        userEmail={user?.email || null}
+        userEmail={userProfile?.email || userProfile?.name || null}
         onSwitchAccount={() => {
           setShowShareModal(false);
           void handleLogin(true);
         }}
-        onSignOut={() => void handleSignOut()}
+        onSignOut={handleSignOut}
         onClose={() => setShowShareModal(false)}
       />
 

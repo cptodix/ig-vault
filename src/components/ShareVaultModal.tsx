@@ -1,6 +1,6 @@
 import React from 'react';
 import {ExternalLink, FileSpreadsheet, FolderOpen, Users, X} from 'lucide-react';
-import type {WorkspaceSetup} from '../lib/googleWorkspace';
+import type {WorkspaceSetup} from '../types';
 
 interface ShareVaultModalProps {
   open: boolean;

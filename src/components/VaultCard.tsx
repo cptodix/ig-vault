@@ -13,6 +13,7 @@ interface VaultCardProps {
     updates: {name: string; category: VaultCategory; location: string}
   ) => void;
   onRequestDelete: (item: VaultItem) => void;
+  onTokenExpired?: () => void;
 }
 
 function isSafeHttpUrl(raw: string): boolean {
@@ -38,6 +39,7 @@ export const VaultCard: React.FC<VaultCardProps> = ({
   matchReason,
   onRequestEdit,
   onRequestDelete,
+  onTokenExpired,
 }) => {
   const [isEditing, setIsEditing] = useState(false);
   const [editName, setEditName] = useState(item.name);
@@ -73,6 +75,7 @@ export const VaultCard: React.FC<VaultCardProps> = ({
         instantDataUrl={instantDataUrl}
         name={item.name}
         category={item.category}
+        onTokenExpired={onTokenExpired}
       />
 
       <div className="flex flex-1 flex-col p-4 sm:p-5">

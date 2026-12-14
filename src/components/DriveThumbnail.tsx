@@ -1,6 +1,5 @@
 import React, {useEffect, useState} from 'react';
 import {Compass, MapPin, Shirt, Sparkles, Utensils} from 'lucide-react';
-import {fetchDriveImageBlobUrl} from '../lib/googleWorkspace';
 import type {VaultCategory} from '../types';
 
 const memoryImageCache = new Map<string, string>();
@@ -11,6 +10,31 @@ interface DriveThumbnailProps {
   instantDataUrl?: string;
   name: string;
   category: VaultCategory;
+  onTokenExpired?: () => void;
+}
+
+async function fetchDriveImageBlobUrl(
+  accessToken: string,
+  fileId: string,
+  onTokenExpired?: () => void
+): Promise<string> {
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+  );
+  if (res.status === 401) {
+    onTokenExpired?.();
+    throw new Error('Sesi Google Drive berakhir.');
+  }
+  if (!res.ok) {
+    throw new Error(`Gagal memuat gambar Drive (${res.status}).`);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
 }
 
 const CategoryIcon: React.FC<{category: VaultCategory}> = ({category}) => {
@@ -34,6 +58,7 @@ export const DriveThumbnail: React.FC<DriveThumbnailProps> = ({
   instantDataUrl,
   name,
   category,
+  onTokenExpired,
 }) => {
   const [src, setSrc] = useState<string | null>(() => {
     if (instantDataUrl) return instantDataUrl;
@@ -68,7 +93,7 @@ export const DriveThumbnail: React.FC<DriveThumbnailProps> = ({
     }
 
     let cancelled = false;
-    fetchDriveImageBlobUrl(accessToken, fileId)
+    fetchDriveImageBlobUrl(accessToken, fileId, onTokenExpired)
       .then((blobUrl) => {
         memoryImageCache.set(fileId, blobUrl);
         if (!cancelled) {
@@ -85,7 +110,7 @@ export const DriveThumbnail: React.FC<DriveThumbnailProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [fileId, accessToken, instantDataUrl]);
+  }, [fileId, accessToken, instantDataUrl, onTokenExpired]);
 
   if (src && !failed) {
     return (

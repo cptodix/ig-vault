@@ -1,9 +1,10 @@
 import {
-  VAULT_CATEGORIES,
-  type ArchivePipelineResult,
+  ALLOWED_CATEGORIES,
+  type AIExtractionResult,
   type VaultCategory,
   type VaultItem,
-} from '../types';
+  type WorkspaceSetup,
+} from './types';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
@@ -23,28 +24,38 @@ const SHEET_HEADERS = [
   'Image_File_ID',
 ];
 
-export interface WorkspaceSetup {
-  rootFolderId: string;
-  rootFolderUrl: string;
-  spreadsheetId: string;
-  spreadsheetUrl: string;
-  sheetTabName: string;
-  sheetId: number;
-}
+export class GoogleWorkspaceError extends Error {
+  statusCode: number;
+  code: string;
 
-export class WorkspaceAuthError extends Error {
-  constructor(message: string) {
+  constructor(message: string, statusCode = 500, code = 'WORKSPACE_ERROR') {
     super(message);
-    this.name = 'WorkspaceAuthError';
+    this.statusCode = statusCode;
+    this.code = code;
   }
 }
 
-async function googleFetch(url: string, accessToken: string, init: RequestInit = {}): Promise<Response> {
+export function extractBearerToken(authHeader: string | string[] | undefined): string | null {
+  const raw = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+  if (!raw) return null;
+  const match = raw.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : null;
+}
+
+async function googleFetch(
+  url: string,
+  accessToken: string,
+  init: RequestInit = {}
+): Promise<Response> {
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${accessToken}`);
   const res = await fetch(url, {...init, headers});
   if (res.status === 401) {
-    throw new WorkspaceAuthError('Sesi Google Anda berakhir. Silakan masuk kembali untuk melanjutkan.');
+    throw new GoogleWorkspaceError(
+      'Token akses Google Drive sudah kedaluwarsa. Silakan hubungkan ulang Google Drive.',
+      401,
+      'TOKEN_EXPIRED'
+    );
   }
   return res;
 }
@@ -53,17 +64,19 @@ function escapeDriveQuery(val: string): string {
   return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
-function sanitizeFilename(raw: string): string {
+export function sanitizeFilesystemName(raw: string): string {
   return (
     raw
       .replace(/[/\\:*?"<>|]+/g, ' ')
       .replace(/\s+/g, ' ')
-      .trim() || 'Instagram Save'
+      .trim() || 'Simpanan Instagram'
   ).slice(0, 80);
 }
 
-function normalizeCategory(raw: string): VaultCategory {
-  const found = VAULT_CATEGORIES.find((c) => c.toLowerCase() === raw.trim().toLowerCase());
+export function normalizeCategory(raw: string): VaultCategory {
+  const found = ALLOWED_CATEGORIES.find(
+    (c) => c.toLowerCase() === String(raw || '').trim().toLowerCase()
+  );
   return found || 'Other';
 }
 
@@ -86,22 +99,26 @@ async function findOrCreateFolder(
     qParts.push(`'${escapeDriveQuery(parentId)}' in parents`);
   }
 
-  const listUrl = `${DRIVE_API}/files?q=${encodeURIComponent(qParts.join(' and '))}&fields=${encodeURIComponent(
+  const listUrl = `${DRIVE_API}/files?q=${encodeURIComponent(
+    qParts.join(' and ')
+  )}&fields=${encodeURIComponent(
     'files(id,name,webViewLink,shared,ownedByMe)'
   )}&orderBy=sharedWithMeTime desc,createdTime asc&includeItemsFromAllDrives=true&supportsAllDrives=true`;
 
   const listRes = await googleFetch(listUrl, accessToken);
   if (!listRes.ok) {
-    throw new Error(`Failed to search Google Drive folders (${listRes.status}).`);
+    throw new GoogleWorkspaceError(
+      `Gagal mencari folder Google Drive (${listRes.status}).`,
+      listRes.status
+    );
   }
+
   const listData = (await listRes.json()) as {
-    files?: Array<{id: string; name: string; webViewLink?: string; shared?: boolean; ownedByMe?: boolean}>;
+    files?: Array<{id: string; name: string; webViewLink?: string; shared?: boolean}>;
   };
 
   if (listData.files && listData.files.length > 0) {
-    // Prefer a shared folder (so both partners use the same shared IG Vault) or first match
-    const preferred =
-      listData.files.find((f) => f.shared) || listData.files[0];
+    const preferred = listData.files.find((f) => f.shared) || listData.files[0];
     return {
       id: preferred.id,
       webViewLink: preferred.webViewLink || `https://drive.google.com/drive/folders/${preferred.id}`,
@@ -120,9 +137,44 @@ async function findOrCreateFolder(
 
   if (!createRes.ok) {
     const text = await createRes.text();
-    throw new Error(`Failed to create Drive folder "${name}": ${text.slice(0, 160)}`);
+    throw new GoogleWorkspaceError(
+      `Gagal membuat folder Drive "${name}": ${text.slice(0, 160)}`,
+      createRes.status
+    );
   }
 
+  const created = (await createRes.json()) as {id: string; webViewLink?: string};
+  return {
+    id: created.id,
+    webViewLink: created.webViewLink || `https://drive.google.com/drive/folders/${created.id}`,
+  };
+}
+
+async function createUniqueFolder(
+  accessToken: string,
+  name: string,
+  parentId: string
+): Promise<{id: string; webViewLink: string}> {
+  const createRes = await googleFetch(
+    `${DRIVE_API}/files?fields=id,webViewLink&supportsAllDrives=true`,
+    accessToken,
+    {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        name,
+        mimeType: 'application/vnd.google-apps.folder',
+        parents: [parentId],
+      }),
+    }
+  );
+  if (!createRes.ok) {
+    const text = await createRes.text();
+    throw new GoogleWorkspaceError(
+      `Gagal membuat folder item "${name}": ${text.slice(0, 160)}`,
+      createRes.status
+    );
+  }
   const created = (await createRes.json()) as {id: string; webViewLink?: string};
   return {
     id: created.id,
@@ -141,7 +193,10 @@ async function getSpreadsheetTabMetadata(
     accessToken
   );
   if (!res.ok) {
-    throw new Error(`Failed to inspect spreadsheet metadata (${res.status}).`);
+    throw new GoogleWorkspaceError(
+      `Gagal membaca metadata spreadsheet (${res.status}).`,
+      res.status
+    );
   }
   const data = (await res.json()) as {
     sheets?: Array<{properties?: {sheetId?: number; title?: string}}>;
@@ -154,10 +209,8 @@ async function getSpreadsheetTabMetadata(
 }
 
 export async function ensureVaultWorkspace(accessToken: string): Promise<WorkspaceSetup> {
-  // 1. Find or create root folder "IG Vault" (checks both My Drive and Shared With Me)
   const rootFolder = await findOrCreateFolder(accessToken, ROOT_FOLDER_NAME);
 
-  // 2. Find or create master Google Sheet "IG Vault Index" inside IG Vault
   const q = [
     `name = '${escapeDriveQuery(INDEX_SHEET_NAME)}'`,
     "mimeType = 'application/vnd.google-apps.spreadsheet'",
@@ -166,11 +219,16 @@ export async function ensureVaultWorkspace(accessToken: string): Promise<Workspa
   ].join(' and ');
 
   const searchRes = await googleFetch(
-    `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name,webViewLink)&includeItemsFromAllDrives=true&supportsAllDrives=true`,
+    `${DRIVE_API}/files?q=${encodeURIComponent(
+      q
+    )}&fields=files(id,name,webViewLink)&includeItemsFromAllDrives=true&supportsAllDrives=true`,
     accessToken
   );
   if (!searchRes.ok) {
-    throw new Error(`Failed to search for IG Vault Index (${searchRes.status}).`);
+    throw new GoogleWorkspaceError(
+      `Gagal mencari spreadsheet IG Vault Index (${searchRes.status}).`,
+      searchRes.status
+    );
   }
 
   const searchData = (await searchRes.json()) as {
@@ -184,8 +242,7 @@ export async function ensureVaultWorkspace(accessToken: string): Promise<Workspa
   if (searchData.files && searchData.files.length > 0) {
     spreadsheetId = searchData.files[0].id;
     spreadsheetUrl =
-      searchData.files[0].webViewLink ||
-      `https://docs.google.com/spreadsheets/d/${spreadsheetId}`;
+      searchData.files[0].webViewLink || `https://docs.google.com/spreadsheets/d/${spreadsheetId}`;
   } else {
     const createRes = await googleFetch(
       `${DRIVE_API}/files?fields=id,webViewLink&supportsAllDrives=true`,
@@ -202,7 +259,10 @@ export async function ensureVaultWorkspace(accessToken: string): Promise<Workspa
     );
     if (!createRes.ok) {
       const text = await createRes.text();
-      throw new Error(`Failed to create IG Vault Index sheet: ${text.slice(0, 160)}`);
+      throw new GoogleWorkspaceError(
+        `Gagal membuat IG Vault Index: ${text.slice(0, 160)}`,
+        createRes.status
+      );
     }
     const created = (await createRes.json()) as {id: string; webViewLink?: string};
     spreadsheetId = created.id;
@@ -211,15 +271,14 @@ export async function ensureVaultWorkspace(accessToken: string): Promise<Workspa
     isNewSheet = true;
   }
 
-  // Always inspect actual first tab name instead of assuming "Sheet1"
   const tab = await getSpreadsheetTabMetadata(accessToken, spreadsheetId);
+  const headerRange = `'${tab.title.replace(/'/g, "''")}'!A1:I1`;
 
   if (isNewSheet) {
-    const headerRange = `'${tab.title.replace(/'/g, "''")}'!A1:I1`;
     await googleFetch(
-      `${SHEETS_API}/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
-        headerRange
-      )}?valueInputOption=RAW`,
+      `${SHEETS_API}/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}/values/${encodeURIComponent(headerRange)}?valueInputOption=RAW`,
       accessToken,
       {
         method: 'PUT',
@@ -228,21 +287,19 @@ export async function ensureVaultWorkspace(accessToken: string): Promise<Workspa
       }
     );
   } else {
-    // Verify header row exists if sheet was empty
-    const checkRange = `'${tab.title.replace(/'/g, "''")}'!A1:I1`;
     const checkRes = await googleFetch(
-      `${SHEETS_API}/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
-        checkRange
-      )}`,
+      `${SHEETS_API}/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}/values/${encodeURIComponent(headerRange)}`,
       accessToken
     );
     if (checkRes.ok) {
       const checkJson = (await checkRes.json()) as {values?: string[][]};
       if (!checkJson.values || checkJson.values.length === 0) {
         await googleFetch(
-          `${SHEETS_API}/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
-            checkRange
-          )}?valueInputOption=RAW`,
+          `${SHEETS_API}/spreadsheets/${encodeURIComponent(
+            spreadsheetId
+          )}/values/${encodeURIComponent(headerRange)}?valueInputOption=RAW`,
           accessToken,
           {
             method: 'PUT',
@@ -277,7 +334,10 @@ export async function fetchVaultItems(
   );
 
   if (!res.ok) {
-    throw new Error(`Failed to load IG Vault Index rows (${res.status}).`);
+    throw new GoogleWorkspaceError(
+      `Gagal memuat baris IG Vault Index (${res.status}).`,
+      res.status
+    );
   }
 
   const data = (await res.json()) as {values?: string[][]};
@@ -290,7 +350,7 @@ export async function fetchVaultItems(
 
     const timestamp = String(row[0] || '').trim();
     const category = normalizeCategory(String(row[1] || 'Other'));
-    const name = String(row[2] || 'Untitled Save').trim();
+    const name = String(row[2] || 'Simpanan Tanpa Judul').trim();
     const location = String(row[3] || 'N/A').trim() || 'N/A';
     const summaryRaw = String(row[4] || '').trim();
     const keywordsRaw = String(row[5] || '').trim();
@@ -334,22 +394,13 @@ export async function fetchVaultItems(
   return items.reverse();
 }
 
-function base64ToUint8Array(base64: string): Uint8Array {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-async function uploadMultipartFileToDrive(
+async function uploadMultipartBufferToDrive(
   accessToken: string,
   params: {
     name: string;
     mimeType: string;
     parentId: string;
-    content: Uint8Array | string;
+    content: Buffer;
   }
 ): Promise<{id: string; webViewLink: string}> {
   const boundary = `ig_vault_boundary_${Date.now()}_${Math.random().toString(36).slice(2)}`;
@@ -358,24 +409,20 @@ async function uploadMultipartFileToDrive(
     parents: [params.parentId],
   });
 
-  const head = [
-    `--${boundary}\r\n`,
-    'Content-Type: application/json; charset=UTF-8\r\n\r\n',
-    metadataPart,
-    '\r\n',
-    `--${boundary}\r\n`,
-    `Content-Type: ${params.mimeType}\r\n\r\n`,
-  ].join('');
+  const head = Buffer.from(
+    [
+      `--${boundary}\r\n`,
+      'Content-Type: application/json; charset=UTF-8\r\n\r\n',
+      metadataPart,
+      '\r\n',
+      `--${boundary}\r\n`,
+      `Content-Type: ${params.mimeType}\r\n\r\n`,
+    ].join(''),
+    'utf8'
+  );
 
-  const tail = `\r\n--${boundary}--`;
-  const bodyParts: BlobPart[] =
-    typeof params.content === 'string'
-      ? [head, params.content, tail]
-      : [head, params.content.buffer.slice(params.content.byteOffset, params.content.byteOffset + params.content.byteLength) as ArrayBuffer, tail];
-
-  const bodyBlob = new Blob(bodyParts, {
-    type: `multipart/related; boundary=${boundary}`,
-  });
+  const tail = Buffer.from(`\r\n--${boundary}--`, 'utf8');
+  const body = Buffer.concat([head, params.content, tail]);
 
   const res = await googleFetch(
     `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id,webViewLink&supportsAllDrives=true`,
@@ -385,13 +432,16 @@ async function uploadMultipartFileToDrive(
       headers: {
         'Content-Type': `multipart/related; boundary=${boundary}`,
       },
-      body: bodyBlob,
+      body,
     }
   );
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Failed to upload ${params.name} to Google Drive: ${errText.slice(0, 160)}`);
+    throw new GoogleWorkspaceError(
+      `Gagal mengunggah ${params.name} ke Google Drive: ${errText.slice(0, 160)}`,
+      res.status
+    );
   }
 
   const data = (await res.json()) as {id: string; webViewLink?: string};
@@ -415,7 +465,7 @@ function buildSummaryMarkdown(params: {
   const bulletLines =
     params.summary.length > 0
       ? params.summary.map((line) => `- ${line}`).join('\n')
-      : '- Saved from Instagram';
+      : '- Disimpan dari Instagram';
 
   return [
     `# ${params.name}`,
@@ -438,74 +488,76 @@ function buildSummaryMarkdown(params: {
   ].join('\n');
 }
 
-export async function saveArchiveToWorkspace(
+export async function saveArchiveToGoogleWorkspace(
   accessToken: string,
-  workspace: WorkspaceSetup,
-  archive: ArchivePipelineResult
-): Promise<VaultItem> {
-  const safeName = sanitizeFilename(archive.analysis.name);
-  const category = normalizeCategory(archive.analysis.category);
+  params: {
+    analysis: AIExtractionResult;
+    imageBuffer: Buffer;
+    imageMimeType: string;
+    cleanUrl: string;
+    caption: string;
+    username: string;
+  }
+): Promise<{item: VaultItem; workspace: WorkspaceSetup}> {
+  const workspace = await ensureVaultWorkspace(accessToken);
+  const safeName = sanitizeFilesystemName(params.analysis.name);
+  const category = normalizeCategory(params.analysis.category);
   const now = new Date();
-  const datePrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
-    now.getDate()
-  ).padStart(2, '0')}`;
+  const datePrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(
+    2,
+    '0'
+  )}-${String(now.getDate()).padStart(2, '0')}`;
   const timestampIso = now.toISOString();
 
-  // 1. Find or create category subfolder inside IG Vault
   const categoryFolder = await findOrCreateFolder(
     accessToken,
     category,
     workspace.rootFolderId
   );
 
-  // 2. Create item folder "{YYYY-MM-DD} - {name}" inside category subfolder
   const itemFolderName = `${datePrefix} - ${safeName}`;
-  const itemFolder = await findOrCreateFolderUnique(
+  const itemFolder = await createUniqueFolder(
     accessToken,
     itemFolderName,
     categoryFolder.id
   );
 
-  // 3. Upload photo.jpg inside item folder
-  const imageBytes = base64ToUint8Array(archive.imageBase64);
-  const photoUpload = await uploadMultipartFileToDrive(accessToken, {
+  const photoUpload = await uploadMultipartBufferToDrive(accessToken, {
     name: 'photo.jpg',
-    mimeType: archive.imageMimeType || 'image/jpeg',
+    mimeType: params.imageMimeType || 'image/jpeg',
     parentId: itemFolder.id,
-    content: imageBytes,
+    content: params.imageBuffer,
   });
 
-  // 4. Upload summary.md inside item folder
   const markdown = buildSummaryMarkdown({
     name: safeName,
     category,
-    location: archive.analysis.location || 'N/A',
+    location: params.analysis.location || 'N/A',
     dateSaved: datePrefix,
-    instagramUrl: archive.cleanUrl,
-    summary: archive.analysis.summary,
-    searchKeywords: archive.analysis.search_keywords,
-    caption: archive.scraped.caption,
-    username: archive.scraped.username,
+    instagramUrl: params.cleanUrl,
+    summary: params.analysis.summary,
+    searchKeywords: params.analysis.search_keywords,
+    caption: params.caption,
+    username: params.username,
   });
 
-  await uploadMultipartFileToDrive(accessToken, {
+  await uploadMultipartBufferToDrive(accessToken, {
     name: 'summary.md',
     mimeType: 'text/markdown',
     parentId: itemFolder.id,
-    content: markdown,
+    content: Buffer.from(markdown, 'utf8'),
   });
 
-  // 5. Append row to IG Vault Index spreadsheet
-  const summaryCell = archive.analysis.summary.map((s) => `• ${s}`).join('\n');
-  const keywordsCell = archive.analysis.search_keywords.join(', ');
+  const summaryCell = params.analysis.summary.map((s) => `• ${s}`).join('\n');
+  const keywordsCell = params.analysis.search_keywords.join(', ');
   const rowValues = [
     timestampIso,
     category,
     safeName,
-    archive.analysis.location || 'N/A',
+    params.analysis.location || 'N/A',
     summaryCell,
     keywordsCell,
-    archive.cleanUrl || '',
+    params.cleanUrl || '',
     itemFolder.webViewLink,
     photoUpload.id,
   ];
@@ -525,7 +577,10 @@ export async function saveArchiveToWorkspace(
 
   if (!appendRes.ok) {
     const errText = await appendRes.text();
-    throw new Error(`Saved files to Drive, but failed to update IG Vault Index: ${errText.slice(0, 160)}`);
+    throw new GoogleWorkspaceError(
+      `File tersimpan di Drive, tetapi gagal memperbarui IG Vault Index: ${errText.slice(0, 160)}`,
+      appendRes.status
+    );
   }
 
   const appendJson = (await appendRes.json()) as {
@@ -535,57 +590,31 @@ export async function saveArchiveToWorkspace(
   const rowNumber = rangeMatch ? Number(rangeMatch[1]) : undefined;
 
   return {
-    id: itemFolder.id,
-    rowNumber,
-    timestamp: timestampIso,
-    category,
-    name: safeName,
-    location: archive.analysis.location || 'N/A',
-    summary: archive.analysis.summary,
-    searchKeywords: archive.analysis.search_keywords,
-    instagramUrl: archive.cleanUrl || '',
-    driveFolderUrl: itemFolder.webViewLink,
-    imageFileId: photoUpload.id,
-    folderId: itemFolder.id,
-  };
-}
-
-async function findOrCreateFolderUnique(
-  accessToken: string,
-  name: string,
-  parentId: string
-): Promise<{id: string; webViewLink: string}> {
-  const createRes = await googleFetch(
-    `${DRIVE_API}/files?fields=id,webViewLink&supportsAllDrives=true`,
-    accessToken,
-    {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        name,
-        mimeType: 'application/vnd.google-apps.folder',
-        parents: [parentId],
-      }),
-    }
-  );
-  if (!createRes.ok) {
-    const text = await createRes.text();
-    throw new Error(`Failed to create item folder "${name}": ${text.slice(0, 160)}`);
-  }
-  const created = (await createRes.json()) as {id: string; webViewLink?: string};
-  return {
-    id: created.id,
-    webViewLink: created.webViewLink || `https://drive.google.com/drive/folders/${created.id}`,
+    workspace,
+    item: {
+      id: itemFolder.id,
+      rowNumber,
+      timestamp: timestampIso,
+      category,
+      name: safeName,
+      location: params.analysis.location || 'N/A',
+      summary: params.analysis.summary,
+      searchKeywords: params.analysis.search_keywords,
+      instagramUrl: params.cleanUrl || '',
+      driveFolderUrl: itemFolder.webViewLink,
+      imageFileId: photoUpload.id,
+      folderId: itemFolder.id,
+    },
   };
 }
 
 export async function updateVaultItemInWorkspace(
   accessToken: string,
-  workspace: WorkspaceSetup,
   item: VaultItem,
   updates: {name: string; category: VaultCategory; location: string}
 ): Promise<VaultItem> {
-  const safeName = sanitizeFilename(updates.name);
+  const workspace = await ensureVaultWorkspace(accessToken);
+  const safeName = sanitizeFilesystemName(updates.name);
   const newCategory = normalizeCategory(updates.category);
   const newLocation = updates.location.trim() || 'N/A';
 
@@ -603,12 +632,17 @@ export async function updateVaultItemInWorkspace(
       }
     );
     if (!res.ok) {
-      throw new Error(`Failed to update row in IG Vault Index (${res.status}).`);
+      throw new GoogleWorkspaceError(
+        `Gagal memperbarui baris IG Vault Index (${res.status}).`,
+        res.status
+      );
     }
   }
 
   if (item.folderId) {
-    const datePrefix = item.timestamp ? item.timestamp.slice(0, 10) : new Date().toISOString().slice(0, 10);
+    const datePrefix = item.timestamp
+      ? item.timestamp.slice(0, 10)
+      : new Date().toISOString().slice(0, 10);
     const newFolderName = `${datePrefix} - ${safeName}`;
 
     let queryParams = 'supportsAllDrives=true';
@@ -618,7 +652,6 @@ export async function updateVaultItemInWorkspace(
         newCategory,
         workspace.rootFolderId
       );
-      // Fetch current parents to move folder cleanly
       const metaRes = await googleFetch(
         `${DRIVE_API}/files/${encodeURIComponent(item.folderId)}?fields=parents&supportsAllDrives=true`,
         accessToken
@@ -654,9 +687,10 @@ export async function updateVaultItemInWorkspace(
 
 export async function deleteVaultItemInWorkspace(
   accessToken: string,
-  workspace: WorkspaceSetup,
   item: VaultItem
 ): Promise<void> {
+  const workspace = await ensureVaultWorkspace(accessToken);
+
   if (item.folderId) {
     await googleFetch(
       `${DRIVE_API}/files/${encodeURIComponent(item.folderId)}?supportsAllDrives=true`,
@@ -693,22 +727,10 @@ export async function deleteVaultItemInWorkspace(
       }
     );
     if (!res.ok) {
-      throw new Error(`Failed to remove row from IG Vault Index (${res.status}).`);
+      throw new GoogleWorkspaceError(
+        `Gagal menghapus baris dari IG Vault Index (${res.status}).`,
+        res.status
+      );
     }
   }
-}
-
-export async function fetchDriveImageBlobUrl(
-  accessToken: string,
-  fileId: string
-): Promise<string> {
-  const res = await googleFetch(
-    `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
-    accessToken
-  );
-  if (!res.ok) {
-    throw new Error(`Failed to load image ${fileId}`);
-  }
-  const blob = await res.blob();
-  return URL.createObjectURL(blob);
 }

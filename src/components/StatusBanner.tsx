@@ -10,6 +10,7 @@ interface StatusBannerProps {
   canUseScreenshotFallback: boolean;
   savedItem: VaultItem | null;
   needsAuthToFinishSave: boolean;
+  isReconnect?: boolean;
   onSignInToFinish: () => void;
   onOpenScreenshotFallback: () => void;
   onDismiss: () => void;
@@ -28,6 +29,7 @@ export const StatusBanner: React.FC<StatusBannerProps> = ({
   canUseScreenshotFallback,
   savedItem,
   needsAuthToFinishSave,
+  isReconnect = false,
   onSignInToFinish,
   onOpenScreenshotFallback,
   onDismiss,
@@ -97,17 +99,24 @@ export const StatusBanner: React.FC<StatusBannerProps> = ({
         </div>
       )}
 
-      {needsAuthToFinishSave && (
+      {needsAuthToFinishSave && !isWorking && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
             <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Postingan selesai dianalisis dan siap disimpan
+              {isReconnect
+                ? 'Sesi Google Drive berakhir — postingan siap disimpan'
+                : 'Postingan siap diproses & disimpan'}
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Masuk dengan Google untuk menyimpan foto, ringkasan, dan entri indeks ke IG Vault bersama Anda.
+              {isReconnect
+                ? 'Hubungkan ulang Google Drive agar IG Vault langsung mengarsipkan postingan ini ke Drive & Sheets.'
+                : 'Masuk dengan Google agar IG Vault dapat menganalisis dan menyimpannya ke Google Drive bersama Anda.'}
             </p>
           </div>
-          <GoogleSignInButton onClick={onSignInToFinish} label="Masuk untuk menyimpan" />
+          <GoogleSignInButton
+            onClick={onSignInToFinish}
+            label={isReconnect ? 'Hubungkan Ulang Google Drive' : 'Masuk untuk menyimpan'}
+          />
         </div>
       )}
 
