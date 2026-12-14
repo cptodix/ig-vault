@@ -109,6 +109,28 @@ function getInitialTheme(): 'dark' | 'light' {
   return 'dark';
 }
 
+async function readApiJson<T extends object>(
+  res: Response
+): Promise<Partial<T> & {error?: string; code?: string}> {
+  type ApiPayload = Partial<T> & {error?: string; code?: string};
+  const text = await res.text();
+  if (!text) return {} as ApiPayload;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object') {
+      return parsed as ApiPayload;
+    }
+    return {} as ApiPayload;
+  } catch {
+    const snippet = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
+    return {
+      error: snippet
+        ? `Server (${res.status}): ${snippet}`
+        : `Respons server tidak valid (${res.status}).`,
+    } as ApiPayload;
+  }
+}
+
 export default function App() {
   // Theme state (Dark Mode as default)
   const [theme, setTheme] = useState<'dark' | 'light'>(() => getInitialTheme());
@@ -248,19 +270,17 @@ export default function App() {
             Authorization: `Bearer ${token}`,
           },
         });
-        const data = (await res.json().catch(() => ({}))) as {
+        const data = await readApiJson<{
           items?: VaultItem[];
           workspace?: WorkspaceSetup;
-          error?: string;
-          code?: string;
-        };
+        }>(res);
 
         if (res.status === 401 || data.code === 'TOKEN_EXPIRED') {
           handleAuthExpired();
           return null;
         }
         if (!res.ok) {
-          throw new Error(data.error || 'Gagal memuat IG Vault Index.');
+          throw new Error(data.error || `Gagal memuat IG Vault Index (${res.status}).`);
         }
 
         const ws = data.workspace || null;
@@ -347,11 +367,11 @@ export default function App() {
           body: JSON.stringify({instagramUrl: cleaned}),
         });
 
-        const data = (await res.json().catch(() => ({}))) as Partial<ArchiveApiResponse> & {
-          error?: string;
-          code?: string;
-          canUseScreenshotFallback?: boolean;
-        };
+        const data = await readApiJson<
+          Partial<ArchiveApiResponse> & {
+            canUseScreenshotFallback?: boolean;
+          }
+        >(res);
 
         if (res.status === 401 || data.code === 'TOKEN_EXPIRED') {
           setPendingInstagramUrl(cleaned);
@@ -439,10 +459,7 @@ export default function App() {
           }),
         });
 
-        const data = (await res.json().catch(() => ({}))) as Partial<ArchiveApiResponse> & {
-          error?: string;
-          code?: string;
-        };
+        const data = await readApiJson<Partial<ArchiveApiResponse>>(res);
 
         if (res.status === 401 || data.code === 'TOKEN_EXPIRED') {
           setPendingScreenshot(payload);
@@ -627,11 +644,9 @@ export default function App() {
         },
         body: JSON.stringify({query: trimmed, items}),
       });
-      const data = (await res.json().catch(() => ({}))) as {
+      const data = await readApiJson<{
         matches?: SearchMatch[];
-        error?: string;
-        code?: string;
-      };
+      }>(res);
       if (res.status === 401 || data.code === 'TOKEN_EXPIRED') {
         handleAuthExpired();
         return;
@@ -676,11 +691,9 @@ export default function App() {
           updates: pendingEdit.updates,
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as {
+      const data = await readApiJson<{
         item?: VaultItem;
-        error?: string;
-        code?: string;
-      };
+      }>(res);
       if (res.status === 401 || data.code === 'TOKEN_EXPIRED') {
         handleAuthExpired();
         setPendingEdit(null);
@@ -726,11 +739,9 @@ export default function App() {
         },
         body: JSON.stringify({item: pendingDelete}),
       });
-      const data = (await res.json().catch(() => ({}))) as {
+      const data = await readApiJson<{
         ok?: boolean;
-        error?: string;
-        code?: string;
-      };
+      }>(res);
       if (res.status === 401 || data.code === 'TOKEN_EXPIRED') {
         handleAuthExpired();
         setPendingDelete(null);

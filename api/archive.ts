@@ -8,14 +8,14 @@ import {
   sanitizeFilesystemName,
   saveArchiveToGoogleWorkspace,
   updateVaultItemInWorkspace,
-} from './_lib/googleWorkspace';
+} from './_lib/googleWorkspace.js';
 import type {
   AIExtractionResult,
   ApiRequest,
   ApiResponse,
   VaultCategory,
   VaultItem,
-} from './_lib/types';
+} from './_lib/types.js';
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -485,7 +485,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   }
 
   try {
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+    let rawBody = req.body;
+    if (Buffer.isBuffer(rawBody)) {
+      rawBody = rawBody.toString('utf8');
+    }
+    if (typeof rawBody === 'string') {
+      try {
+        rawBody = JSON.parse(rawBody);
+      } catch {
+        rawBody = {};
+      }
+    }
+    const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<
       string,
       unknown
     >;

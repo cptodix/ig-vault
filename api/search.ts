@@ -4,8 +4,8 @@ import {
   extractBearerToken,
   fetchVaultItems,
   GoogleWorkspaceError,
-} from './_lib/googleWorkspace';
-import type {ApiRequest, ApiResponse, VaultItem} from './_lib/types';
+} from './_lib/googleWorkspace.js';
+import type {ApiRequest, ApiResponse, VaultItem} from './_lib/types.js';
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -45,7 +45,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       return;
     }
 
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+    let rawBody = req.body;
+    if (Buffer.isBuffer(rawBody)) {
+      rawBody = rawBody.toString('utf8');
+    }
+    if (typeof rawBody === 'string') {
+      try {
+        rawBody = JSON.parse(rawBody);
+      } catch {
+        rawBody = {};
+      }
+    }
+    const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as {
       query?: string;
       items?: VaultItem[];
     };
